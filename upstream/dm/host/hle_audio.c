@@ -57,6 +57,7 @@ typedef struct {
     _Atomic uint64_t render_frames, render_nonzero_samples, render_starved_frames;
     _Atomic unsigned render_peak;
     uint64_t report_ns;
+    _Atomic int reopen;                // 流被断开（输出设备变了），通知线程去重开 | The stream was disconnected (the output changed): the notification thread reopens it
 #endif
 } aout;
 
@@ -74,10 +75,17 @@ static void notify_release(aout *a) {
         dispatch_semaphore_signal(a->notify_sem);
 }
 
+#ifdef __ANDROID__
+static void au_reopen(aout *a);
+#endif
 static void *event_notify(void *p) {
     aout *a = p;
     for (;;) {
         dispatch_semaphore_wait(a->notify_sem, DISPATCH_TIME_FOREVER);
+#ifdef __ANDROID__
+        if (atomic_exchange_explicit(&a->reopen, 0, memory_order_acq_rel) && atomic_load_explicit(&a->notify_run, memory_order_acquire))
+            au_reopen(a);
+#endif
         if (atomic_exchange_explicit(&a->notify_pending, 0, memory_order_acq_rel) && a->event)
             hle_signal_system_event(a->event);
         atomic_store_explicit(&a->notify_armed, 0, memory_order_release);
@@ -179,9 +187,24 @@ static aaudio_data_callback_result_t au_render(AAudioStream *stream, void *ctx, 
     while (peak > previous && !atomic_compare_exchange_weak_explicit(&a->render_peak, &previous, peak, memory_order_relaxed, memory_order_relaxed)) {}
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
-static void au_open(aout *a) {
+// 输出设备变了（插拔耳机、蓝牙连上或断开、USB 声卡）：AAudio 断开流（AAUDIO_ERROR_DISCONNECTED），之后不再回调，
+// 缓冲不再释放，FMOD 输出线程永久等待。回调里不能关流：只记一笔，交给通知线程（au_reopen）。
+// The output changed (headphones plugged in or out, Bluetooth connected or gone, a USB audio device): AAudio disconnects
+// the stream (AAUDIO_ERROR_DISCONNECTED), which then calls back no more, so buffers are no longer released and the FMOD
+// output thread waits forever. A stream can't be closed from its own callback: only note it for the notification thread (au_reopen).
+static void au_error(AAudioStream *stream, void *ctx, aaudio_result_t error) {
+    (void)stream; aout *a = ctx;
+    if (error != AAUDIO_ERROR_DISCONNECTED) return;
+    atomic_store_explicit(&a->reopen, 1, memory_order_release);
+    dispatch_semaphore_signal(a->notify_sem);
+}
+// 打不开不再致命：a->au 留空，这一路由静音接收端按实时消耗（节奏不断），回前台时再试（dm_audio_suspend）。返回是否打开。
+// Failing to open is no longer fatal: a->au stays NULL and the silent sink consumes for this output in real time (pacing
+// unbroken); it is tried again on resume (dm_audio_suspend). Returns whether the stream opened.
+static int au_open(aout *a) {
+    a->au = NULL;
     AAudioStreamBuilder *builder = NULL;
-    if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK) die("AAudio builder failed");
+    if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK) { LOG("【红】AAudio builder failed: silent sink instead"); return 0; }
     AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
     AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
     AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
@@ -191,15 +214,22 @@ static void au_open(aout *a) {
     AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
     AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
     AAudioStreamBuilder_setDataCallback(builder, au_render, a);
-    aaudio_result_t result = AAudioStreamBuilder_openStream(builder, &a->au);
+    AAudioStreamBuilder_setErrorCallback(builder, au_error, a);
+    AAudioStream *stream = NULL;
+    aaudio_result_t result = AAudioStreamBuilder_openStream(builder, &stream);
     AAudioStreamBuilder_delete(builder);
-    if (result != AAUDIO_OK) die("AAudio open failed: %s", AAudio_convertResultToText(result));
-    if (AAudioStream_getSampleRate(a->au) != RATE || AAudioStream_getChannelCount(a->au) != (a->ch > 2 ? 2 : a->ch) ||
-        AAudioStream_getFormat(a->au) != AAUDIO_FORMAT_PCM_I16) die("AAudio negotiated an unsupported PCM format");
+    if (result != AAUDIO_OK) { LOG("【红】AAudio open failed: %s: silent sink instead", AAudio_convertResultToText(result)); return 0; }
+    if (AAudioStream_getSampleRate(stream) != RATE || AAudioStream_getChannelCount(stream) != (a->ch > 2 ? 2 : a->ch) ||
+        AAudioStream_getFormat(stream) != AAUDIO_FORMAT_PCM_I16) {
+        LOG("【红】AAudio negotiated an unsupported PCM format: silent sink instead");
+        AAudioStream_close(stream); return 0;
+    }
+    a->au = stream;
     a->report_ns = now_ns();
     LOG("[audio-output] opened device=%d rate=%d channels=%d format=%d burst=%d performance=%d",
         AAudioStream_getDeviceId(a->au), AAudioStream_getSampleRate(a->au), AAudioStream_getChannelCount(a->au),
         AAudioStream_getFormat(a->au), AAudioStream_getFramesPerBurst(a->au), AAudioStream_getPerformanceMode(a->au));
+    return 1;
 }
 static OSStatus AudioOutputUnitStart(AudioUnit unit) { return AAudioStream_requestStart(unit); }
 static OSStatus AudioOutputUnitStop(AudioUnit unit) {
@@ -266,6 +296,36 @@ static int real_audio(void) {
     return TARGET_OS_IPHONE;
 #endif
 }
+#ifdef __ANDROID__
+static void sink_start(aout *a) { atomic_store_explicit(&a->null_run, 1, memory_order_release); pthread_create(&a->null_th, NULL, null_sink, a); }
+static void sink_stop(aout *a) { atomic_store_explicit(&a->null_run, 0, memory_order_release); pthread_join(a->null_th, NULL); }
+// 通知线程上（au_error 记下的）：关掉断开的流，在当前默认输出上重开。正在播放时静音接收端先接手（缓冲照常释放），
+// 新流开好再换回；开不成就留着静音接收端，回前台时再试（dm_audio_suspend）。持 a->m 与 g_aos_lock：与起停、切后台互斥，
+// 同一时刻只有一个消费者。
+// On the notification thread (noted by au_error): close the disconnected stream and open one on the current default
+// output. While playing, the silent sink takes over first (buffers keep being released) and hands back once the new
+// stream is open; if it can't be opened the silent sink stays, and it is tried again on resume (dm_audio_suspend). Holds
+// a->m and g_aos_lock: excluded from start / stop and from going to background, so only one consumer at a time.
+static void au_reopen(aout *a) {
+    pthread_mutex_lock(&a->m);
+    pthread_mutex_lock(&g_aos_lock);
+    int playing = atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED && !g_suspended;
+    if (a->au) {
+        LOG("[audio-output] disconnected from device=%d: reopening on the current output", AAudioStream_getDeviceId(a->au));
+        AAudioStream_close(a->au); a->au = NULL;
+        if (playing) sink_start(a);
+    }
+    if (au_open(a) && playing) {
+        sink_stop(a);
+        if (AudioOutputUnitStart(a->au)) {
+            LOG("【红】AAudio start after reopen failed: silent sink instead");
+            AAudioStream_close(a->au); a->au = NULL; sink_start(a);
+        }
+    }
+    pthread_mutex_unlock(&g_aos_lock);
+    pthread_mutex_unlock(&a->m);
+}
+#endif
 
 // AudioOutParameter = { int32 sampleRate; uint16 channelCount; uint16 _r; ... }，0 = 系统默认（48 kHz / 2 声道）
 // AudioOutParameter = { int32 sampleRate; uint16 channelCount; uint16 _r; ... }, 0 = system default (48 kHz / 2 channels)
@@ -309,19 +369,24 @@ HLE_FORCE("_ZN2nn5audio12OpenAudioOutEPNS0_8AudioOutEPNS_2os11SystemEventEPKcRKN
 }
 HLE_FORCE("_ZN2nn5audio13StartAudioOutEPNS0_8AudioOutE", "开始播放", Result, h_au_Start, void *g) {
     aout *a = ao(g);
-    pthread_mutex_lock(&a->m); int was = atomic_load_explicit(&a->state, memory_order_relaxed); atomic_store_explicit(&a->state, STATE_STARTED, memory_order_release); pthread_mutex_unlock(&a->m);
-    if (was == STATE_STARTED) return RES_OK;
-    if (a->au && !g_suspended) { if (AudioOutputUnitStart(a->au)) die("AudioUnit 启动失败"); }
-    else { atomic_store_explicit(&a->null_run, 1, memory_order_release); pthread_create(&a->null_th, NULL, null_sink, a); }
+    // 起停都在 a->m 下：Android 的重开（au_reopen）会换掉 a->au | Start and stop run under a->m: Android's reopen (au_reopen) replaces a->au
+    pthread_mutex_lock(&a->m); int was = atomic_load_explicit(&a->state, memory_order_relaxed); atomic_store_explicit(&a->state, STATE_STARTED, memory_order_release);
+    if (was != STATE_STARTED) {
+        if (a->au && !g_suspended) { if (AudioOutputUnitStart(a->au)) die("AudioUnit 启动失败"); }
+        else { atomic_store_explicit(&a->null_run, 1, memory_order_release); pthread_create(&a->null_th, NULL, null_sink, a); }
+    }
+    pthread_mutex_unlock(&a->m);
     return RES_OK;
 }
 HLE_FORCE("_ZN2nn5audio12StopAudioOutEPNS0_8AudioOutE", "停止播放", void, h_au_Stop, void *g) {
     aout *a = ao(g);
-    pthread_mutex_lock(&a->m); int was = atomic_load_explicit(&a->state, memory_order_relaxed); atomic_store_explicit(&a->state, STATE_STOPPED, memory_order_release); pthread_mutex_unlock(&a->m);
-    if (was != STATE_STARTED) return;
-    pthread_mutex_lock(&g_aos_lock); int susp = g_suspended; pthread_mutex_unlock(&g_aos_lock);
-    if (a->au && !susp) AudioOutputUnitStop(a->au);
-    else { atomic_store_explicit(&a->null_run, 0, memory_order_release); pthread_join(a->null_th, NULL); }   // 静音接收端（含暂停期间接手的） | Silent sink (including one that took over during suspension)
+    pthread_mutex_lock(&a->m); int was = atomic_load_explicit(&a->state, memory_order_relaxed); atomic_store_explicit(&a->state, STATE_STOPPED, memory_order_release);
+    if (was == STATE_STARTED) {
+        pthread_mutex_lock(&g_aos_lock); int susp = g_suspended; pthread_mutex_unlock(&g_aos_lock);
+        if (a->au && !susp) AudioOutputUnitStop(a->au);
+        else { atomic_store_explicit(&a->null_run, 0, memory_order_release); pthread_join(a->null_th, NULL); }   // 静音接收端（含暂停期间接手的） | Silent sink (including one that took over during suspension)
+    }
+    pthread_mutex_unlock(&a->m);
 }
 HLE_FORCE("_ZN2nn5audio13CloseAudioOutEPNS0_8AudioOutE", "关闭音频输出", void, h_au_Close, void *g) {
     h_au_Stop(g);
@@ -382,6 +447,19 @@ void dm_audio_suspend(int on) {
         g_suspended = on; int failed = 0;
         for (int i = 0; i < AOMAX; i++) {
             aout *a = g_aos[i];
+#ifdef __ANDROID__
+            // 没有流的输出（打开或重开没成）：回前台时再开一次；a->m 被占就留到下次（锁序是 a->m 在前）
+            // An output with no stream (its open or reopen failed): open it again on resume; if a->m is busy, next time
+            // (the lock order is a->m first)
+            if (a && !a->au && !on && real_audio() && pthread_mutex_trylock(&a->m) == 0) {
+                if (au_open(a) && atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED) {
+                    sink_stop(a);
+                    if (AudioOutputUnitStart(a->au)) { AAudioStream_close(a->au); a->au = NULL; sink_start(a); }
+                }
+                pthread_mutex_unlock(&a->m);
+                continue;
+            }
+#endif
             if (!a || !a->au || atomic_load_explicit(&a->state, memory_order_acquire) != STATE_STARTED) continue;
             // 暂停期间改由静音接收端按实时消耗：否则缓冲不再释放，FMOD 输出线程永久等待、游戏音频节奏卡死（来电打断同理）
             // While suspended the silent sink consumes in real time instead: otherwise buffers are no longer released, the FMOD output thread waits forever and the game's audio pacing stalls (same for an incoming call interruption)
